@@ -1,8 +1,8 @@
 # PowerShot V1 BootDisk
 
-通过 USB 在 Windows 上查看、启用或关闭 **Canon PowerShot V1** 的机身启动标志和 SD 卡 `BOOTDISK` 标记。写标志时，SD 卡可以留在相机里。
+通过 USB 在 Windows 或 macOS 上查看、启用或关闭 **Canon PowerShot V1** 的机身启动标志和 SD 卡 `BOOTDISK` 标记。写标志时，SD 卡可以留在相机里。
 
-**仅适用于固件 1.2.0 · Windows 10/11 · .NET Framework 4.8**
+**仅适用于固件 1.2.0 · Windows 10/11 (.NET Framework 4.8) · macOS 12+ (Universal)**
 
 > [!WARNING]
 > **1.0.0-rc.1 是非官方实验版。** 两个标志都会持久保存，关机或取出电池不会撤销更改。写入中断可能导致相机无法启动或 SD 卡数据损坏。请先备份照片和原有启动文件，并给电池充满电。
@@ -12,8 +12,8 @@
 ## 快速开始
 
 0. **装入固件。** 用读卡器连接 SD 卡，在根目录装入目标 `AUTOEXEC.BIN` 文件。
-1. **准备相机。** 保持 USB 断开，在相机上装好 SD 卡，将相机的 USB 连接设为“照片导入/遥控”。退出电脑上可能占用相机的导入或遥控软件。
-2. **连接并读取。** 用 USB 数据线将一台 V1 直连电脑。运行 `V1BootDisk.exe`，点击 **读取状态**。
+1. **准备相机。** 保持 USB 断开，在相机上装好 SD 卡，将相机的 USB 连接设为“照片导入/遥控”。退出电脑上可能占用相机的导入或遥控软件（macOS 上请关闭“照片”“图像捕捉”及 EOS Utility 等自动导入软件）。
+2. **连接并读取。** 用 USB 数据线将一台 V1 直连电脑。Windows 运行 `V1BootDisk.exe`（macOS 运行 `V1BootDisk.app`），点击 **读取状态**。
 3. **选择更改。** 两项默认均为“不更改”。按下表选择，点击 **确认更改**，核对弹窗中的变更清单。没有实际变化时，按钮保持灰色。
 4. **等待回读。** 确认后请勿关机、拔线或换卡。等程序显示结果，再点 **读取状态**，分别核对机身和 SD 卡。
 5. **重启相机。** 等待相机结束读写，断开 USB 后关机再开机。
@@ -47,7 +47,7 @@ Bootdisk工具只管理标志，不复制或检查 `AUTOEXEC.BIN`。启用前，
 | 显示“写入状态待核实”或“操作未完成” | 先保留备份。待相机结束读写、连接恢复正常后重新读取两个标志。不要直接重复写入。 |
 | 装入启动卡后无法正常启动 | 关机后拔出SD卡，尝试启动相机。之后连接USB，使用Bootdisk工具关闭启动机身启动标志。 |
 
-点击 **打开备份目录** 可查看每次操作的记录。默认位置为 `%LOCALAPPDATA%\PowerShotV1BootDisk\Backups\`。
+点击 **打开备份目录** 可查看每次操作的记录。Windows 默认位置为 `%LOCALAPPDATA%\PowerShotV1BootDisk\Backups\`，macOS 默认位置为 `~/Library/Application Support/PowerShotV1BootDisk/Backups/`。
 
 程序会在写入前保存所选目标的原始扇区，成功回读后保存对应快照。这些备份不包含照片。工具不提供整块恢复功能。
 
@@ -68,6 +68,8 @@ Use at your own risk.
 
 ## 从源码构建
 
+### Windows
+
 在 Windows 上安装 .NET SDK 和 .NET Framework 4.8 Developer Pack。在仓库根目录打开 PowerShell，运行以下命令即可编译并执行离线测试。
 
 ```powershell
@@ -76,16 +78,28 @@ Use at your own risk.
 
 生成的程序位于 `bin\Release\net48\V1BootDisk.exe`。项目使用 C#、WPF 和 Windows WPD。请保留 x86 构建目标，WPD 互操作结构依赖 32 位布局。
 
+### macOS
+
+在 macOS 上安装 Xcode Command Line Tools (`xcode-select --install`)。在仓库根目录打开终端，运行以下命令即可编译 Universal (`arm64` + `x86_64`) 应用包并执行离线测试。
+
+```zsh
+./macos/build.sh --test
+```
+
+生成的应用程序位于 `macos/build/Release/V1BootDisk.app`。macOS 版本使用原生 Swift、AppKit 与系统内置 `ImageCaptureCore` 框架实现 PTP 通信，无第三方依赖。
+
 
 <details>
 <summary>源码导航</summary>
 
 | 文件 | 用途 |
 | --- | --- |
-| [MainWindow.xaml](src/MainWindow.xaml) · [App.cs](src/App.cs) | 界面、确认弹窗与异步操作 |
+| [MainWindow.xaml](src/MainWindow.xaml) · [App.cs](src/App.cs) | Windows 界面、确认弹窗与异步操作 |
 | [Controller.cs](src/Controller.cs) | 写入顺序、备份和结果核验 |
 | [Model.cs](src/Model.cs) | 机身标志、卡布局和本地记录 |
 | [CameraSession.cs](src/CameraSession.cs) · [Fingerprints.cs](src/Fingerprints.cs) | V1 会话与版本检查 |
 | [WpdPtp.cs](src/WpdPtp.cs) · [WpdInterop.cs](src/WpdInterop.cs) · [MtpTransfer.cs](src/MtpTransfer.cs) | Windows USB 通信 |
+| [macos/src/App.swift](macos/src/App.swift) · [macos/src/MacPtp.swift](macos/src/MacPtp.swift) | macOS AppKit 界面与 ImageCaptureCore USB 通信 |
+| [macos/src/Controller.swift](macos/src/Controller.swift) · [macos/src/Model.swift](macos/src/Model.swift) · [macos/src/CameraSession.swift](macos/src/CameraSession.swift) | macOS 核心校验、备份与 V1 会话逻辑 |
 
 </details>
