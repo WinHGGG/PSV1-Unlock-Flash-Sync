@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x86</PlatformTarget>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <AssemblyName>V1BootDisk</AssemblyName>
+    <RootNamespace>V1BootDisk</RootNamespace>
+    <Version>1.0.0-rc.1</Version>
+    <Product>PowerShot V1 BootDisk</Product>
+    <Description>PowerShot V1 启动标志管理工具</Description>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <UseAppHost>false</UseAppHost>
+    <LangVersion>7.3</LangVersion>
+    <ApplicationIcon>src\app.ico</ApplicationIcon>
+    <ApplicationManifest>src\app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src\*.cs" />
+    <EmbeddedResource Include="src\MainWindow.xaml" LogicalName="MainWindow.xaml" />
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="System.Xaml" />
+  </ItemGroup>
+</Project>
