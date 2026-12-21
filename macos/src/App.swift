@@ -414,7 +414,9 @@ final class BootDiskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let delegate = BootDiskApp()
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 
     private static func acquireInstanceLock() -> Bool {
@@ -902,37 +904,46 @@ final class BootDiskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         self.detailLabel.stringValue = msg
                     }
                 }
-                defer { outcome = action.outcome }
-                let device = try ImageCapturePtp.connect(log: log) { msg in
-                    DispatchQueue.main.async {
-                        self.detailLabel.stringValue = msg
+                let result: Snapshot
+                do {
+                    let device = try ImageCapturePtp.connect(log: log) { msg in
+                        DispatchQueue.main.async {
+                            self.detailLabel.stringValue = msg
+                        }
                     }
+                    defer { device.close() }
+                    result = try action.run(
+                        camera: CameraSession(device: device, log: log),
+                        before: before,
+                        body: bodyChoice,
+                        sd: sdChoice
+                    )
+                    outcome = action.outcome
+                } catch {
+                    outcome = action.outcome
+                    log.write("ERROR: \(error.localizedDescription)")
+                    throw error
                 }
-                defer { device.close() }
-                let result = try action.run(
-                    camera: CameraSession(device: device, log: log),
-                    before: before,
-                    body: bodyChoice,
-                    sd: sdChoice
-                )
+                let finalOutcome = outcome
                 DispatchQueue.main.async {
-                    self.display(result, inspect: !apply, detail: outcome)
+                    self.display(result, inspect: !apply, detail: finalOutcome)
                     self.busy = false
                     self.refresh()
                 }
             } catch {
                 let msg = error.localizedDescription
+                let finalOutcome = outcome
                 DispatchQueue.main.async {
                     self.statusLabel.textColor = .stateFirebrick
                     self.statusLabel.stringValue = apply ? "操作未完成" : "读取未完成"
-                    self.detailLabel.stringValue = (apply ? outcome + "。 " : "") + msg
+                    self.detailLabel.stringValue = (apply ? finalOutcome + "。 " : "") + msg
                     self.setState(self.bodyStateLabel, value: nil, fallback: "需重读")
                     self.setState(self.sdStateLabel, value: nil, fallback: "需重读")
                     if apply {
                         let alert = NSAlert()
                         alert.alertStyle = .warning
                         alert.messageText = "操作未完成"
-                        alert.informativeText = outcome + "\n\n" + msg +
+                        alert.informativeText = finalOutcome + "\n\n" + msg +
                             "\n\n请保留备份，先核对状态，勿直接重复写入。"
                         alert.addButton(withTitle: "好")
                         alert.beginSheetModal(for: self.window)

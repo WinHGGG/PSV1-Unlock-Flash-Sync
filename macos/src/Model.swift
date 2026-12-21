@@ -379,8 +379,15 @@ enum Rules {
 final class RunLog {
     let folder: URL
     private let handle: FileHandle
+    private let lock = NSLock()
+    private var isClosed = false
     private var checks: Int = 0
-    private(set) var alignmentFailures: [String] = []
+    private var _alignmentFailures: [String] = []
+    var alignmentFailures: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _alignmentFailures
+    }
     private let isoFormatter: ISO8601DateFormatter
 
     init(root: URL) throws {
@@ -400,6 +407,9 @@ final class RunLog {
     }
 
     func write(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if isClosed { return }
         let line = "\(isoFormatter.string(from: Date()))  \(text)\n"
         if let data = line.data(using: .utf8) {
             try? handle.write(contentsOf: data)
@@ -435,19 +445,33 @@ final class RunLog {
     }
 
     func aligned(address: UInt32, alignment: UInt32, site: String, obj: String, phase: String) -> Bool {
+        lock.lock()
         checks += 1
         let order = checks
-        if address % alignment == 0 { return true }
+        if address % alignment == 0 {
+            lock.unlock()
+            return true
+        }
         let line = String(
             format: "ALIGN order=%d address=0x%08X required=%u remainder=%u site=%@ object=%@ phase=%@",
             order, address, alignment, address % alignment, site, obj, phase
         )
-        alignmentFailures.append(line)
-        write(line)
+        _alignmentFailures.append(line)
+        let closed = isClosed
+        let lineData = "\(isoFormatter.string(from: Date()))  \(line)\n".data(using: .utf8)
+        if !closed, let data = lineData {
+            try? handle.write(contentsOf: data)
+            try? handle.synchronize()
+        }
+        lock.unlock()
         return false
     }
 
     func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        if isClosed { return }
+        isClosed = true
         try? handle.synchronize()
         try? handle.close()
     }

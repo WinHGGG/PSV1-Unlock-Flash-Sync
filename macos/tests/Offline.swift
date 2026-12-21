@@ -336,6 +336,24 @@ enum Offline {
             try flow()
             try wireChecks()
 
+            let concurrentLog = try RunLog(root: root)
+            let group = DispatchGroup()
+            for t in 0 ..< 4 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    for i in 0 ..< 25 {
+                        concurrentLog.write("thread=\(t) iter=\(i)")
+                    }
+                    group.leave()
+                }
+            }
+            group.wait()
+            concurrentLog.close()
+            concurrentLog.write("after-close-ignored")
+            let logText = try String(contentsOf: concurrentLog.folder.appendingPathComponent("session.txt"), encoding: .utf8)
+            let lines = logText.split(separator: "\n")
+            try check(lines.count == 100 && !logText.contains("after-close-ignored"), "RunLog concurrent writes")
+
             var snapshotPath: String?
             let args = CommandLine.arguments
             if let idx = args.firstIndex(of: "--snapshot"), idx + 1 < args.count {

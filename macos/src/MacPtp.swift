@@ -89,21 +89,23 @@ final class ImageCapturePtp: PtpDevice {
     static let powerShotV1ProductID: Int32 = 0x3311
     static let maximumReadBytes = 65536
 
-    private let browser: ICDeviceBrowser
     private let camera: ICCameraDevice
-    private let proxy: DelegateProxy
+    private let proxy: CameraDelegateProxy
     private let diagnostic: ((String) -> Void)?
+    private let closeLock = NSLock()
     private var transactionID: UInt32 = 0
     private var closed = false
     private var faulted = false
 
+    fileprivate static func isPowerShotV1(_ device: ICDevice) -> Bool {
+        device.usbVendorID == canonVendorID && device.usbProductID == powerShotV1ProductID
+    }
+
     private init(
-        browser: ICDeviceBrowser,
         camera: ICCameraDevice,
-        proxy: DelegateProxy,
+        proxy: CameraDelegateProxy,
         diagnostic: ((String) -> Void)?
     ) {
-        self.browser = browser
         self.camera = camera
         self.proxy = proxy
         self.diagnostic = diagnostic
@@ -116,8 +118,7 @@ final class ImageCapturePtp: PtpDevice {
     static func connect(log: RunLog, progress: ((String) -> Void)? = nil) throws -> ImageCapturePtp {
         precondition(!Thread.isMainThread, "ImageCapturePtp.connect must run on a background thread")
 
-        let proxy = DelegateProxy()
-        let browser = ICDeviceBrowser()
+        let registry = SharedDeviceRegistry.shared
         let enumDone = DispatchSemaphore(value: 0)
         var enumSignaled = false
         let lock = NSLock()
@@ -130,33 +131,49 @@ final class ImageCapturePtp: PtpDevice {
             if shouldSignal { enumDone.signal() }
         }
 
-        proxy.onEnumerationDone = { signalEnum() }
-        proxy.onFirstDeviceSettled = {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                signalEnum()
-            }
+        var settleWorkItem: DispatchWorkItem?
+        func scheduleSettle(delay: TimeInterval) {
+            dispatchPrecondition(condition: .onQueue(.main))
+            settleWorkItem?.cancel()
+            let item = DispatchWorkItem { signalEnum() }
+            settleWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
 
         DispatchQueue.main.async {
-            browser.delegate = proxy
-            let mask = ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue
-            browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: mask) ?? .camera
-            browser.start()
+            registry.onV1Added = { moreComing in
+                scheduleSettle(delay: moreComing ? 0.8 : 0.3)
+            }
+            registry.onEnumerationDone = {
+                let all = registry.collectCameras()
+                let hasV1 = all.contains(where: { isPowerShotV1($0) })
+                log.write("ImageCapture didEnumerateLocalDevices cameras=\(all.count) hasV1=\(hasV1)")
+                if hasV1 && settleWorkItem == nil {
+                    scheduleSettle(delay: 0.3)
+                }
+            }
+            registry.ensureStarted()
+            if registry.collectCameras().contains(where: { isPowerShotV1($0) }) {
+                scheduleSettle(delay: 0.3)
+            }
         }
 
-        _ = enumDone.wait(timeout: .now() + 2.5)
+        _ = enumDone.wait(timeout: .now() + 3.0)
 
-        let matches: [ICCameraDevice] = onMainSync {
-            proxy.cameras.filter {
-                $0.usbVendorID == canonVendorID && $0.usbProductID == powerShotV1ProductID
-            }
+        let (allCameras, matches): ([ICCameraDevice], [ICCameraDevice]) = onMainSync {
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            registry.onEnumerationDone = nil
+            registry.onV1Added = nil
+            let all = registry.collectCameras()
+            return (all, all.filter { isPowerShotV1($0) })
         }
 
         if matches.count != 1 {
-            DispatchQueue.main.async {
-                browser.delegate = nil
-                browser.stop()
-            }
+            let summary = allCameras.map {
+                "\($0.name ?? "?")(vid=0x\(String($0.usbVendorID, radix: 16)),pid=0x\(String($0.usbProductID, radix: 16)),transport=\($0.transportType ?? "?"))"
+            }.joined(separator: "; ")
+            log.write("ImageCapture discovery count=\(matches.count) all=[\(summary)]")
             throw AppError(
                 matches.isEmpty
                     ? "未找到 PowerShot V1。请选择“照片导入/遥控”，用 USB 数据线直连，退出其他相机软件。"
@@ -167,12 +184,13 @@ final class ImageCapturePtp: PtpDevice {
         let camera = matches[0]
         log.write("ImageCapture found \(camera.name ?? "Canon") vid=0x\(String(camera.usbVendorID, radix: 16)) pid=0x\(String(camera.usbProductID, radix: 16))")
 
+        let proxy = CameraDelegateProxy()
         let sessionSem = DispatchSemaphore(value: 0)
         var openError: Error?
         let catalogSem = DispatchSemaphore(value: 0)
         var catalogSignaled = false
 
-        proxy.onCatalogReady = {
+        func signalCatalog() {
             lock.lock()
             let should = !catalogSignaled
             catalogSignaled = true
@@ -181,6 +199,12 @@ final class ImageCapturePtp: PtpDevice {
         }
 
         DispatchQueue.main.async {
+            proxy.onCatalogReady = { signalCatalog() }
+            proxy.onDeviceReady = {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    signalCatalog()
+                }
+            }
             camera.delegate = proxy
             camera.requestOpenSession(options: [:]) { error in
                 openError = error
@@ -190,18 +214,18 @@ final class ImageCapturePtp: PtpDevice {
 
         if sessionSem.wait(timeout: .now() + 20) == .timedOut {
             DispatchQueue.main.async {
+                proxy.onCatalogReady = nil
+                proxy.onDeviceReady = nil
                 camera.delegate = nil
-                browser.delegate = nil
-                browser.stop()
             }
             throw AppError("打开相机会话超时。请断开 USB，关闭照片/图像捕捉等软件后重试。")
         }
 
         if let openError {
             DispatchQueue.main.async {
+                proxy.onCatalogReady = nil
+                proxy.onDeviceReady = nil
                 camera.delegate = nil
-                browser.delegate = nil
-                browser.stop()
             }
             throw AppError("无法打开相机会话：\(openError.localizedDescription)")
         }
@@ -211,8 +235,12 @@ final class ImageCapturePtp: PtpDevice {
         }
         if !alreadyReady {
             progress?("正在等待相机完成就绪…")
-            let waitResult = catalogSem.wait(timeout: .now() + 30)
-            log.write(waitResult == .success ? "ImageCapture catalog ready" : "ImageCapture catalog wait timed out; continuing")
+            let waitResult = catalogSem.wait(timeout: .now() + 10)
+            log.write(waitResult == .success ? "ImageCapture catalog/device ready" : "ImageCapture catalog wait timed out; continuing")
+        }
+        onMainSync {
+            proxy.onCatalogReady = nil
+            proxy.onDeviceReady = nil
         }
 
         let canPtp = onMainSync {
@@ -220,12 +248,12 @@ final class ImageCapturePtp: PtpDevice {
         }
         if !canPtp {
             log.write("Camera capabilities do not include ICCameraDeviceCanAcceptPTPCommands")
-            let ptp = ImageCapturePtp(browser: browser, camera: camera, proxy: proxy, diagnostic: log.write)
+            let ptp = ImageCapturePtp(camera: camera, proxy: proxy, diagnostic: log.write)
             ptp.close()
             throw AppError("相机当前模式不支持 PTP 指令。请选择“照片导入/遥控”。")
         }
 
-        return ImageCapturePtp(browser: browser, camera: camera, proxy: proxy, diagnostic: log.write)
+        return ImageCapturePtp(camera: camera, proxy: proxy, diagnostic: log.write)
     }
 
     func execute(
@@ -306,14 +334,27 @@ final class ImageCapturePtp: PtpDevice {
     }
 
     func close() {
-        if closed { return }
+        closeLock.lock()
+        if closed {
+            closeLock.unlock()
+            return
+        }
         closed = true
+        closeLock.unlock()
+
+        if Thread.isMainThread {
+            camera.requestCloseSession(options: [:]) { [camera, proxy] _ in
+                camera.delegate = nil
+                _ = proxy
+            }
+            diagnostic?("MTP_CLOSE dispatched on main thread")
+            return
+        }
+
         let sem = DispatchSemaphore(value: 0)
-        DispatchQueue.main.async { [camera, browser, proxy] in
+        DispatchQueue.main.async { [camera, proxy] in
             camera.requestCloseSession(options: [:]) { _ in
                 camera.delegate = nil
-                browser.delegate = nil
-                browser.stop()
                 _ = proxy
                 sem.signal()
             }
@@ -328,22 +369,48 @@ final class ImageCapturePtp: PtpDevice {
     }
 }
 
-private final class DelegateProxy: NSObject, ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
-    var cameras: [ICCameraDevice] = []
-    var catalogReady = false
-    var onEnumerationDone: (() -> Void)?
-    var onFirstDeviceSettled: (() -> Void)?
-    var onCatalogReady: (() -> Void)?
+private final class SharedDeviceRegistry: NSObject, ICDeviceBrowserDelegate {
+    static let shared = SharedDeviceRegistry()
 
-    // MARK: ICDeviceBrowserDelegate
+    private let browser = ICDeviceBrowser()
+    private var cameras: [ICCameraDevice] = []
+    private var started = false
+
+    var onEnumerationDone: (() -> Void)?
+    var onV1Added: ((Bool) -> Void)?
+
+    func ensureStarted() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if started { return }
+        started = true
+        browser.delegate = self
+        let mask = ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue
+        browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: mask) ?? .camera
+        browser.start()
+    }
+
+    func collectCameras() -> [ICCameraDevice] {
+        dispatchPrecondition(condition: .onQueue(.main))
+        var seen = Set<ObjectIdentifier>()
+        var result: [ICCameraDevice] = []
+        for cam in cameras {
+            if seen.insert(ObjectIdentifier(cam)).inserted { result.append(cam) }
+        }
+        for dev in browser.devices ?? [] {
+            if let cam = dev as? ICCameraDevice, seen.insert(ObjectIdentifier(cam)).inserted {
+                result.append(cam)
+            }
+        }
+        return result
+    }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
         if let cam = device as? ICCameraDevice {
             if !cameras.contains(where: { $0 === cam }) {
                 cameras.append(cam)
             }
-            if !moreComing {
-                onFirstDeviceSettled?()
+            if ImageCapturePtp.isPowerShotV1(cam) {
+                onV1Added?(moreComing)
             }
         }
     }
@@ -355,6 +422,13 @@ private final class DelegateProxy: NSObject, ICDeviceBrowserDelegate, ICCameraDe
     func deviceBrowserDidEnumerateLocalDevices(_ browser: ICDeviceBrowser) {
         onEnumerationDone?()
     }
+}
+
+private final class CameraDelegateProxy: NSObject, ICCameraDeviceDelegate {
+    var catalogReady = false
+    var deviceReady = false
+    var onDeviceReady: (() -> Void)?
+    var onCatalogReady: (() -> Void)?
 
     // MARK: ICDeviceDelegate
 
@@ -362,9 +436,12 @@ private final class DelegateProxy: NSObject, ICDeviceBrowserDelegate, ICCameraDe
 
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {}
 
-    func didRemove(_ device: ICDevice) {
-        cameras.removeAll { $0 === device }
+    func deviceDidBecomeReady(_ device: ICDevice) {
+        deviceReady = true
+        onDeviceReady?()
     }
+
+    func didRemove(_ device: ICDevice) {}
 
     // MARK: ICCameraDeviceDelegate
 
